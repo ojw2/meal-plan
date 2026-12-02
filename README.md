@@ -16,7 +16,9 @@ tailscale serve --bg 3000        # HTTPS at https://<server>.<tailnet>.ts.net
 
 Open the Tailscale URL. The first visit asks you to create the household and its first adult. Add everyone else under **Settings → Members**: adults sign in with a password, kids with a 4–6 digit PIN.
 
-For real recipe suggestions, add a [Spoonacular](https://spoonacular.com/food-api) API key to `.env` as `SPOONACULAR_API_KEY` and set `SPOONACULAR_LIVE=1`. Without them, suggestions come from a small built-in sample set. The free tier allows about 150 points a day, and **Settings** shows today's usage.
+For real recipe suggestions, add a [Tavily](https://tavily.com) API key to `.env` as `TAVILY_API_KEY` and set `TAVILY_LIVE=1`. The free plan gives 1,000 search credits a month and needs no card. Suggestions come from a short list of recipe sites (`RECIPE_SITES` changes it). Without a key, suggestions come from a small built-in sample set. **Settings** shows this month's credits as the app counts them.
+
+For grocery-list ingredient parsing, add a [Spoonacular](https://spoonacular.com/food-api) API key as `SPOONACULAR_API_KEY` and set `SPOONACULAR_LIVE=1`. Without them, a simple built-in parser is used. The free tier allows about 150 points a day.
 
 The app listens only on `127.0.0.1:3000` (`APP_BIND` / `APP_PORT`), so it's reachable only through Tailscale. Migrations run automatically when the app starts.
 
