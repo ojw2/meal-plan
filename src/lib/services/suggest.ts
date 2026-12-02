@@ -1,36 +1,44 @@
-import { and, asc, desc, eq, exists, ilike, inArray, isNull, lte, or } from "drizzle-orm";
+import { createHash } from "node:crypto";
+import { and, asc, desc, eq, exists, ilike, inArray, isNotNull, isNull, lt, lte, or } from "drizzle-orm";
 import { z } from "zod";
 import type { Db, DbOrTx } from "@/db";
-import { recipeIngredients, recipes } from "@/db/schema";
+import { recipeIngredients, recipes, suggestSessions } from "@/db/schema";
 import type { SessionUser } from "@/lib/auth/session";
 import { ServiceError } from "@/lib/errors";
-import {
-  complexSearch,
-  getQuota,
-  isQuotaLow,
-  QuotaExhaustedError,
-  type CallOptions,
-} from "@/lib/spoonacular/client";
+import { readRecipePages, type WebRecipe } from "@/lib/recipe-page";
+import type { PageFetcher } from "@/lib/recipe-page/fetch";
+import { normalizeRecipeUrl } from "@/lib/recipe-page/normalize-url";
+import { mentionsWord, wrongCategory } from "@/lib/suggest/match";
 import {
   collectWithRelaxation,
   MAX_EXTRAS,
   newLadderCursor,
-  PAGE_SIZE,
+  queryFor,
   relaxationSteps,
-} from "@/lib/spoonacular/relax";
-import { ingredientLines } from "@/lib/spoonacular/types";
+  type Loaded,
+  type RelaxStep,
+} from "@/lib/suggest/relax";
+import { getUsage, QuotaExhaustedError, searchRecipes, type CallOptions } from "@/lib/tavily/client";
+import { isAllowedHost } from "@/lib/tavily/sites";
 import { appendDish, editDinner, markPlanned, recipeDetailFields, type Tx } from "./planner";
 import { parsePendingIngredients } from "./ingredients";
 import { assertAdult } from "./permissions";
 
-// The suggest flow (SPEC §4.3): library matches first, then Spoonacular
-// results with constraint relaxation, then commit. Spoonacular's terms only
-// allow keeping a recipe's id, title and image, so the rest of a chosen
-// recipe (ingredients, servings, time, link) is the household's own copy,
-// confirmed and edited by an adult before saving (SPEC §9).
+// The suggest flow (SPEC §4.3): library matches first, then recipes found by
+// web search on the recipe sites (Tavily), read from each page's schema.org
+// data and filtered here with constraint relaxation, then commit. A chosen
+// recipe's details are the household's own copy, confirmed and edited by an
+// adult before saving (SPEC §9).
 
 const role = z.enum(["main", "side"], { error: "Pick main or side" });
 
+/** Pages read per request, so one tap can't run away (SPEC §6). */
+const MAX_PAGE_FETCHES = 16;
+const REQUEST_DEADLINE_MS = 12_000;
+/** A search's result lists are pinned this long; then it must start again. */
+const SESSION_TTL_MS = 60 * 60 * 1000;
+
+export type SearchOptions = CallOptions & { fetcher?: PageFetcher };
 
 // ---------------------------------------------------------------------------
 // Search
@@ -42,24 +50,25 @@ export type LibraryMatch = {
   readyInMinutes: number | null;
   sourceUrl: string | null;
   isFavorite: boolean;
-  spoonacularId: number | null;
   /** Extra ingredients this recipe doesn't mention. */
   missingExtras: string[];
 };
 
 export type Suggestion = {
-  spoonacularId: number;
+  /** The recipe's identity (normalized URL); see `normalizeRecipeUrl`. */
+  key: string;
+  /** The recipe page, credited on the card as `siteName`. */
+  url: string;
+  siteName: string | null;
   title: string;
   imageUrl: string | null;
   readyInMinutes: number | null;
   servings: number | null;
-  sourceUrl: string | null;
-  sourceName: string | null;
   /** Prefill for the confirm step; not stored unless an adult saves it. */
   ingredients: string[];
   /** Over the time budget (found by relaxing it). */
   overBudget: boolean;
-  /** Found by text match rather than as a required ingredient. */
+  /** Found without requiring the ingredient. */
   similarTo: string | null;
   /** Extra ingredients this recipe doesn't use (found once they were dropped). */
   missingExtras: string[];
@@ -69,9 +78,10 @@ export type Suggestion = {
 
 // One entry per relaxation step: 4, or 5 with extra ingredients.
 const cursorSchema = z.object({
-  offsets: z.array(z.number().int().min(0).max(10_000)).min(4).max(5),
+  sessionId: z.uuid(),
+  offsets: z.array(z.number().int().min(0).max(100)).min(4).max(5),
   done: z.array(z.boolean()).min(4).max(5),
-  shownIds: z.array(z.number().int()).max(500),
+  shownKeys: z.array(z.string().max(2100)).max(200),
 });
 export type SuggestCursor = z.infer<typeof cursorSchema>;
 
@@ -105,6 +115,7 @@ export type SuggestResponse = {
   status: "ok" | "quota_exhausted" | "unavailable";
   /** For "unavailable": what went wrong. */
   message?: string;
+  /** This month's search credits, as counted by the app. */
   quota: { left: number | null; low: boolean };
 };
 
@@ -137,7 +148,6 @@ export async function libraryMatches(
       readyInMinutes: recipes.readyInMinutes,
       sourceUrl: recipes.sourceUrl,
       isFavorite: recipes.isFavorite,
-      spoonacularId: recipes.spoonacularId,
     })
     .from(recipes)
     .where(
@@ -192,18 +202,74 @@ export async function libraryMatches(
     .slice(0, limit);
 }
 
+/** What the search needs to stay the same between pages. */
+const inputsHash = (i: { role: string; ingredient: string; extras: string[]; maxTime: number }) =>
+  createHash("sha256")
+    .update(JSON.stringify([i.role, i.ingredient.toLowerCase(), i.extras.map((e) => e.toLowerCase()), i.maxTime]))
+    .digest("hex");
+
+/** The two searches: with the extras (q1), and without (q2). */
+function queryText(q: "q1" | "q2", i: { role: "main" | "side"; ingredient: string; extras: string[] }) {
+  const words = q === "q1" ? [i.ingredient, ...i.extras] : [i.ingredient];
+  return `${words.join(" ")} ${i.role === "main" ? "main dish" : "side dish"} recipe`;
+}
+
+/** Search results the page reader may fetch (https, on a recipe site), deduplicated. */
+function fetchableUrls(urls: string[]): string[] {
+  const seen = new Set<string>();
+  return urls.filter((raw) => {
+    try {
+      const url = new URL(raw);
+      if (url.protocol !== "https:" || !isAllowedHost(url.hostname) || seen.has(url.href)) return false;
+      seen.add(url.href);
+      return true;
+    } catch {
+      return false;
+    }
+  });
+}
+
+/** The pinned session for "Show 3 more", or a new one for a first page. */
+async function openSession(db: DbOrTx, hash: string, sessionId: string | undefined, now: Date) {
+  if (sessionId) {
+    const [row] = await db.select().from(suggestSessions).where(eq(suggestSessions.id, sessionId));
+    if (row && row.inputsHash !== hash) throw new ServiceError("The search changed. Start it again.");
+    if (!row || now.getTime() - row.createdAt.getTime() > SESSION_TTL_MS) {
+      throw new ServiceError("The search expired. Start it again.");
+    }
+    return row;
+  }
+  await db.delete(suggestSessions).where(lt(suggestSessions.createdAt, new Date(now.getTime() - SESSION_TTL_MS)));
+  const [row] = await db.insert(suggestSessions).values({ inputsHash: hash, lists: {}, createdAt: now }).returning();
+  return row;
+}
+
+/** Normalized URLs of active library recipes, by recipe id (SPEC §3 `sourceKey`). */
+async function libraryKeys(db: DbOrTx): Promise<Map<string, string>> {
+  const rows = await db
+    .select({ id: recipes.id, sourceKey: recipes.sourceKey, sourceUrl: recipes.sourceUrl })
+    .from(recipes)
+    .where(and(isNull(recipes.archivedAt), or(isNotNull(recipes.sourceKey), isNotNull(recipes.sourceUrl))));
+  const byKey = new Map<string, string>();
+  for (const r of rows) {
+    const key = r.sourceKey ?? normalizeRecipeUrl(r.sourceUrl);
+    if (key && !byKey.has(key)) byKey.set(key, r.id);
+  }
+  return byKey;
+}
+
 /**
  * One row of suggestions: library matches (first page only), then up to 3
- * Spoonacular results, relaxing constraints as needed. Never throws for API
- * trouble; it reports it in `status` so library matches still show.
+ * recipes from the recipe sites, relaxing constraints as needed. Never throws
+ * for search trouble; it reports it in `status` so library matches still show.
  */
 export async function suggestDishes(
   db: Db,
   actor: SessionUser,
   request: SuggestRequest,
-  opts: CallOptions = {},
+  opts: SearchOptions = {},
 ): Promise<SuggestResponse> {
-  // Searching spends the household's API quota, so it's adults-only too.
+  // Searching spends the household's search credits, so it's adults-only too.
   assertAdult(actor);
   const parsed = suggestRequestSchema.parse(request);
   // Repeats of the main ingredient or of each other add nothing.
@@ -215,74 +281,99 @@ export async function suggestDishes(
   if (input.cursor && input.cursor.offsets.length !== steps.length) {
     throw new ServiceError("The search changed. Start it again.");
   }
+  const session = await openSession(db, inputsHash(input), input.cursor?.sessionId, now);
   const firstPage = !input.cursor;
   const library = firstPage ? await libraryMatches(db, input) : [];
+  const inLibrary = await libraryKeys(db);
 
-  // Library recipes that came from Spoonacular shouldn't show up twice.
-  const libraryIds = library.flatMap((l) => (l.spoonacularId === null ? [] : [l.spoonacularId]));
-  const exclude = new Set([...(input.cursor?.shownIds ?? []), ...libraryIds]);
+  // Library matches shouldn't show up again as search results.
+  const libraryShown = [...inLibrary].flatMap(([key, id]) => (library.some((l) => l.recipeId === id) ? [key] : []));
+  const exclude = new Set([...(input.cursor?.shownKeys ?? []), ...libraryShown]);
   const ladder = input.cursor ?? newLadderCursor(steps.length);
+  const lists = { ...session.lists };
+  const budget = { fetchesLeft: MAX_PAGE_FETCHES, signal: AbortSignal.timeout(REQUEST_DEADLINE_MS) };
+  // Pages read during this request, failures included: later steps re-scan
+  // the same list without re-fetching a page that just failed.
+  const read = new Map<string, Loaded<WebRecipe>>();
 
-  const { found, cursor, error } = await collectWithRelaxation({
+  const accepts = (step: RelaxStep, r: WebRecipe) => {
+    if (wrongCategory(r.categories, input.role)) return false;
+    // A recipe that doesn't say how long it takes can't be held to the budget.
+    if (r.readyInMinutes === null || r.readyInMinutes > step.maxReadyTime) return false;
+    if (step.by === "query") return true;
+    const needed = [input.ingredient, ...(step.withExtras ? extras : [])];
+    return needed.every((term) => mentionsWord(r.ingredients, term));
+  };
+
+  const collected = await collectWithRelaxation<WebRecipe>({
     steps,
     cursor: ladder,
     exclude,
-    fetchPage: (step, offset) =>
-      complexSearch(
+    accepts,
+    list: async (step) => {
+      const q = queryFor(step);
+      if (!lists[q]) {
+        const hits = await searchRecipes(db, queryText(q, input), { ...opts, now });
+        lists[q] = fetchableUrls(hits.map((h) => h.url));
+        await db.update(suggestSessions).set({ lists }).where(eq(suggestSessions.id, session.id));
+      }
+      return lists[q];
+    },
+    load: async (urls) => {
+      const pages = await readRecipePages(
         db,
-        {
-          type: input.role === "main" ? "main course" : "side dish",
-          maxReadyTime: step.maxReadyTime,
-          offset,
-          number: PAGE_SIZE,
-          ...(step.by === "query"
-            ? { query: input.ingredient }
-            : { includeIngredients: [input.ingredient, ...(step.withExtras ? extras : [])].join(",") }),
-        },
-        { ...opts, now },
-      ),
+        urls.filter((u) => !read.has(u)),
+        { budget, fetcher: opts.fetcher, now },
+      );
+      for (const [url, p] of pages) {
+        if (p.outcome !== "aborted") read.set(url, p.outcome === "ok" ? { ...p, key: p.recipe.key } : p);
+      }
+      return new Map(urls.map((u) => [u, read.get(u) ?? { outcome: "aborted" }]));
+    },
+  });
+  const { found, error } = collected;
+
+  // Every page failed (rather than not matching): the sites are down, not
+  // empty. Keep the old position so Retry reads them again.
+  const sitesDown = !error && found.length === 0 && collected.scanned > 0 && collected.failed === collected.scanned;
+  const cursor = sitesDown ? ladder : collected.cursor;
+
+  const results: Suggestion[] = found.map(({ recipe: r, step }) => {
+    const texts = [r.title, ...r.ingredients];
+    return {
+      key: r.key,
+      url: r.url,
+      siteName: r.siteName,
+      title: r.title,
+      imageUrl: r.imageUrl,
+      readyInMinutes: r.readyInMinutes,
+      servings: r.servings,
+      ingredients: r.ingredients,
+      overBudget: r.readyInMinutes !== null && r.readyInMinutes > input.maxTime,
+      similarTo: step.by === "query" ? input.ingredient : null,
+      missingExtras: step.withExtras ? [] : extras.filter((e) => !mentionsWord(texts, e)),
+      libraryRecipeId: inLibrary.get(r.key) ?? null,
+    };
   });
 
-  const inLibrary = found.length
-    ? await db
-        .select({ id: recipes.id, spoonacularId: recipes.spoonacularId })
-        .from(recipes)
-        .where(
-          and(
-            inArray(
-              recipes.spoonacularId,
-              found.map((f) => f.result.id),
-            ),
-            isNull(recipes.archivedAt),
-          ),
-        )
-    : [];
-
-  const results: Suggestion[] = found.map(({ result: r, step }) => ({
-    spoonacularId: r.id,
-    title: r.title,
-    imageUrl: r.image ?? null,
-    readyInMinutes: r.readyInMinutes ?? null,
-    servings: r.servings ?? null,
-    sourceUrl: r.sourceUrl ?? null,
-    sourceName: r.sourceName ?? null,
-    ingredients: ingredientLines(r),
-    overBudget: r.readyInMinutes != null && r.readyInMinutes > input.maxTime,
-    similarTo: step.by === "query" ? input.ingredient : null,
-    missingExtras: step.withExtras ? [] : extras.filter((e) => !mentions([r.title, ...ingredientLines(r)], e)),
-    libraryRecipeId: inLibrary.find((l) => l.spoonacularId === r.id)?.id ?? null,
-  }));
-
-  const quota = await getQuota(db, now);
-  const status = error instanceof QuotaExhaustedError ? "quota_exhausted" : error ? "unavailable" : "ok";
+  const usage = await getUsage(db, now);
+  const status =
+    error instanceof QuotaExhaustedError ? "quota_exhausted" : error || sitesDown ? "unavailable" : "ok";
   return {
     library,
     results,
-    cursor: { ...cursor, shownIds: [...exclude] },
-    hasMore: status === "ok" && cursor.done.some((d) => !d),
+    cursor: { sessionId: session.id, ...cursor, shownKeys: [...exclude].slice(-200) },
+    hasMore: status === "ok" && (collected.budgetHit || cursor.done.some((d) => !d)),
     status,
-    message: status === "unavailable" && error instanceof Error ? error.message : undefined,
-    quota: { left: quota?.left ?? null, low: isQuotaLow(quota) },
+    message:
+      status !== "unavailable"
+        ? undefined
+        : sitesDown
+          ? "The recipe sites aren't responding."
+          : error instanceof Error
+            ? error.message
+            : undefined,
+    quota: { left: usage.left, low: usage.low },
   };
 }
 
@@ -305,11 +396,12 @@ const servings = z
 const pickSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("library"), recipeId: z.uuid(), role }),
   z.object({
-    kind: z.literal("spoonacular"),
+    kind: z.literal("web"),
     role,
-    spoonacularId: z.number().int().positive(),
+    /** The recipe page the search found; the server derives its identity from it. */
+    url: z.url({ protocol: /^https$/ }).max(2000),
     title: z.string().trim().min(1).max(200),
-    imageUrl: z.url({ protocol: /^https?$/ }).max(2000).nullable(),
+    imageUrl: z.url({ protocol: /^https$/ }).max(2000).nullable(),
     // The household's own copy, as confirmed in the confirm step.
     ...recipeDetailFields,
     servings,
@@ -325,9 +417,8 @@ export const picksSchema = z
 export type Pick = z.input<typeof pickSchema>;
 
 /**
- * Adds the chosen dishes to a night. Spoonacular picks are saved to the
- * library first, deduplicated by `spoonacularId`. Returns the number of
- * dishes added.
+ * Adds the chosen dishes to a night. Web picks are saved to the library
+ * first, deduplicated by `sourceKey`. Returns the number of dishes added.
  */
 export async function addSuggestedDishes(
   db: Db,
@@ -341,7 +432,7 @@ export async function addSuggestedDishes(
   const recipeIds: string[] = [];
   await editDinner(db, actor, date, now, async (tx, dinner) => {
     for (const pick of picks) {
-      const recipeId = pick.kind === "library" ? await libraryRecipe(tx, pick.recipeId) : await saveOwnCopy(tx, pick);
+      const recipeId = pick.kind === "library" ? await libraryRecipe(tx, pick.recipeId) : await saveWebCopy(tx, pick);
       await appendDish(tx, dinner, { recipeId, role: pick.role });
       recipeIds.push(recipeId);
     }
@@ -360,14 +451,18 @@ async function libraryRecipe(tx: Tx, recipeId: string): Promise<string> {
   return row.id;
 }
 
-type SpoonacularPick = Extract<z.output<typeof pickSchema>, { kind: "spoonacular" }>;
+type WebPick = Extract<z.output<typeof pickSchema>, { kind: "web" }>;
 
 /**
- * Saves a Spoonacular pick to the library. If it's already there, the
- * existing recipe wins. If it was archived, it comes back with the newly
- * confirmed copy.
+ * Saves a web pick to the library. If the same page is already there, the
+ * existing recipe wins; if it was archived, it comes back with the newly
+ * confirmed copy. Recipes saved before `sourceKey` existed are matched by
+ * their link and given the key.
  */
-async function saveOwnCopy(tx: Tx, pick: SpoonacularPick): Promise<string> {
+async function saveWebCopy(tx: Tx, pick: WebPick): Promise<string> {
+  const url = new URL(pick.url);
+  const key = normalizeRecipeUrl(pick.url);
+  if (!key || !isAllowedHost(url.hostname)) throw new ServiceError("That recipe isn't from one of the recipe sites.");
   const details = {
     title: pick.title,
     imageUrl: pick.imageUrl,
@@ -375,20 +470,42 @@ async function saveOwnCopy(tx: Tx, pick: SpoonacularPick): Promise<string> {
     servings: pick.servings,
     sourceUrl: pick.sourceUrl,
   };
-  const [inserted] = await tx
-    .insert(recipes)
-    .values({ source: "spoonacular", spoonacularId: pick.spoonacularId, dishType: pick.role, ...details })
-    .onConflictDoNothing({ target: recipes.spoonacularId })
-    .returning({ id: recipes.id });
-  if (inserted) {
-    await insertIngredients(tx, inserted.id, pick.ingredients);
-    return inserted.id;
+
+  let existing = (
+    await tx
+      .select({ id: recipes.id, archivedAt: recipes.archivedAt })
+      .from(recipes)
+      .where(eq(recipes.sourceKey, key))
+  )[0];
+  if (!existing) {
+    const legacy = await tx
+      .select({ id: recipes.id, archivedAt: recipes.archivedAt, sourceUrl: recipes.sourceUrl })
+      .from(recipes)
+      .where(and(isNull(recipes.sourceKey), isNotNull(recipes.sourceUrl)))
+      .orderBy(asc(recipes.createdAt), asc(recipes.id));
+    const match = legacy.find((r) => normalizeRecipeUrl(r.sourceUrl) === key);
+    if (match) {
+      await tx.update(recipes).set({ sourceKey: key }).where(eq(recipes.id, match.id));
+      existing = match;
+    }
+  }
+  if (!existing) {
+    const [inserted] = await tx
+      .insert(recipes)
+      .values({ source: "web", sourceKey: key, dishType: pick.role, ...details })
+      .onConflictDoNothing({ target: recipes.sourceKey })
+      .returning({ id: recipes.id });
+    if (inserted) {
+      await insertIngredients(tx, inserted.id, pick.ingredients);
+      return inserted.id;
+    }
+    // Saved by someone else a moment ago.
+    [existing] = await tx
+      .select({ id: recipes.id, archivedAt: recipes.archivedAt })
+      .from(recipes)
+      .where(eq(recipes.sourceKey, key));
   }
 
-  const [existing] = await tx
-    .select({ id: recipes.id, archivedAt: recipes.archivedAt })
-    .from(recipes)
-    .where(eq(recipes.spoonacularId, pick.spoonacularId));
   if (existing.archivedAt) {
     await tx.update(recipes).set({ ...details, archivedAt: null }).where(eq(recipes.id, existing.id));
     await tx.delete(recipeIngredients).where(eq(recipeIngredients.recipeId, existing.id));

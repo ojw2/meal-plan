@@ -102,7 +102,7 @@ export async function unlockWeekAction(_prev: FormState, formData: FormData): Pr
 
 /**
  * Commits the suggest flow. `picks` carries what was chosen as JSON; each
- * Spoonacular pick's confirmed copy comes from fields suffixed with its index.
+ * web pick's confirmed copy comes from fields suffixed with its index.
  */
 export async function addSuggestedDishesAction(_prev: FormState, formData: FormData): Promise<FormState> {
   const actor = await requireUser();
@@ -116,7 +116,7 @@ export async function addSuggestedDishesAction(_prev: FormState, formData: FormD
       throw new ServiceError("Invalid picks.");
     }
     const picks = chosen.map((p, i) =>
-      p.kind === "spoonacular"
+      p.kind === "web"
         ? {
             ...p,
             ingredients: formString(formData, `ingredients-${i}`),

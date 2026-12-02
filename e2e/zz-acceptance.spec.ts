@@ -5,10 +5,10 @@ import { addDays, addDish, dateIn, mondayOf, signInOk } from "./helpers";
 // recurring and eat-out nights) on a phone in under 5 minutes, with cooks
 // filled in automatically. The other §12 criteria are covered by
 // planning.spec.ts (kids are read-only), realtime.spec.ts (two phones),
-// grocery.spec.ts (swapping after shopping), suggest.spec.ts (quota
-// exhausted) and settings-export.spec.ts (export).
+// grocery.spec.ts (swapping after shopping), suggest.spec.ts (search
+// credits used up) and settings-export.spec.ts (export).
 //
-// Runs last ("zz"): it saves a Spoonacular recipe to the library, adds a
+// Runs last ("zz"): it saves a recipe from search to the library, adds a
 // recurring rule and sets Alex as every night's default cook, which the
 // earlier specs don't expect. Its week (~11 weeks out) is clear of theirs.
 test.describe.configure({ mode: "serial" });

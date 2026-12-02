@@ -6,8 +6,8 @@ import { isSameOrigin } from "@/lib/http";
 import { suggestDishes } from "@/lib/services/suggest";
 
 /**
- * One row of the suggest flow (SPEC §4.3). Proxies Spoonacular so the API
- * key stays on the server.
+ * One row of the suggest flow (SPEC §4.3). Searches on the server so the
+ * Tavily API key stays there.
  */
 export async function POST(req: Request) {
   if (!isSameOrigin(req)) return Response.json({ error: "Cross-origin request refused." }, { status: 403 });

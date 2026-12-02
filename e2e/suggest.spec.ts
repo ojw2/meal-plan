@@ -1,8 +1,8 @@
 import { expect, test, type Page } from "@playwright/test";
 import { signInOk, signOut } from "./helpers";
 
-// Milestone 3: the suggest flow, against the fixture corpus (SPOONACULAR_LIVE
-// unset). Runs after planning.spec.ts, reusing its household: weeks start
+// Milestone 3: the suggest flow, against the fixture corpus (TAVILY_LIVE
+// unset: search and recipe pages come from src/lib/fixtures/recipes.json). Runs after planning.spec.ts, reusing its household: weeks start
 // Monday, Alex cooks Tuesdays, and "Tacos" (1 lb ground beef) is in the library.
 test.describe.configure({ mode: "serial" });
 
@@ -58,6 +58,8 @@ test("adult picks a suggested main and side and saves their own copy", async ({ 
   const mains = suggestions(page, "chicken");
   await expect(mains.getByRole("button", { name: /^Choose / })).toHaveCount(3);
   await expect(mains.getByText("Within 30 min")).toHaveCount(3);
+  // Each card credits and links to the recipe's site.
+  await expect(mains.getByRole("link", { name: "Example Kitchen" })).toHaveCount(3);
 
   await page.getByRole("button", { name: "Show 3 more" }).click();
   await expect(mains.getByRole("button", { name: /^Choose / })).toHaveCount(6);
@@ -74,7 +76,7 @@ test("adult picks a suggested main and side and saves their own copy", async ({ 
   await page.getByRole("button", { name: "Choose Roasted Broccoli" }).click();
   await review.click();
 
-  // New Spoonacular picks are prefilled for the adult to confirm or edit.
+  // New picks from the recipe sites are prefilled for the adult to confirm or edit.
   const ingredients = page.getByLabel("Ingredients").first();
   await expect(ingredients).toHaveValue(/1\.5 lb chicken breast, sliced/);
   await ingredients.fill("1.5 lb chicken breast\n2 bell peppers\n8 flour tortillas");
@@ -164,15 +166,21 @@ test("main and side each search with extra ingredients, dropping them only when 
   await expect(dishNames(page)).toHaveText(["Lemon Garlic Chicken Thighs", "Garlic Parmesan Broccoli"]);
 });
 
-test("a Spoonacular outage offers a retry", async ({ page }) => {
+test("a search or recipe-site outage offers a retry", async ({ page }) => {
   await signInOk(page, "alex", "password123");
   await page.goto(`/day/${dateIn(24)}/suggest`);
-  await startSearch(page, "spoonacular-down");
+  await startSearch(page, "search-down");
   // (Next's route announcer is also role="alert".)
   const alert = page.getByRole("alert").filter({ has: page.getByRole("button", { name: "Retry" }) });
-  await expect(alert).toContainText("Spoonacular isn't responding.");
+  await expect(alert).toContainText("Recipe search isn't responding.");
   await alert.getByRole("button", { name: "Retry" }).click();
-  await expect(alert).toContainText("Spoonacular isn't responding.");
+  await expect(alert).toContainText("Recipe search isn't responding.");
+
+  // Search works but every recipe page fails to load.
+  await page.getByRole("button", { name: "Change search" }).click();
+  await startSearch(page, "sites-down");
+  await expect(alert).toContainText("The recipe sites aren't responding.");
+  await expect(page.getByText(/No matches for/)).toHaveCount(0);
   // Manual entry is still a click away.
   await page.getByRole("main").locator(`a[href="/day/${dateIn(24)}"]`).click();
   await expect(page.getByRole("button", { name: "Add dish" })).toBeVisible();
@@ -204,23 +212,18 @@ test("the API refuses cross-origin requests", async ({ page }) => {
   expect(res.status()).toBe(403);
 });
 
-// Keep last: the 402 marks today's quota as used up for the rest of the run.
-test("an exhausted quota falls back to library matches", async ({ page }) => {
+test("used-up search credits fall back to library matches", async ({ page }) => {
   await signInOk(page, "alex", "password123");
   await page.goto(`/day/${dateIn(25)}/suggest`);
-  await startSearch(page, "quota-exhausted");
-  await expect(page.getByText(/daily limit is used up/)).toBeVisible();
-
-  // Uncached (cached pages are still served when the quota is out). Tacos
-  // lists "1 lb ground beef".
-  await page.getByRole("button", { name: "Change search" }).click();
-  await startSearch(page, "ground beef");
-  await expect(page.getByText(/daily limit is used up/)).toBeVisible();
+  // The fixture answers 432 (plan limit) to a search naming "quota-exhausted".
+  // Tacos lists "1 lb ground beef".
+  await startSearch(page, "ground beef", { extras: ["quota-exhausted"] });
+  await expect(page.getByText(/monthly limit is used up/)).toBeVisible();
   await expect(
     page.getByRole("region", { name: "From your recipes: ground beef" }).getByRole("button", { name: "Choose Tacos" }),
   ).toBeVisible();
   await expect(page.getByRole("button", { name: "Retry" })).toHaveCount(0);
 
   await page.goto("/settings");
-  await expect(page.getByTestId("quota")).toContainText("0 left");
+  await expect(page.getByTestId("search-usage")).toContainText(/This month: \d+ of 1000 credits used/);
 });
