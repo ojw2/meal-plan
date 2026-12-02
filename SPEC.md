@@ -100,7 +100,7 @@ ApiUsage
   date, pointsUsed, pointsLeft (from Spoonacular's response headers; parsing only)
 ```
 
-`Recipe.sourceKey` is the normalized URL of the page a web pick came from (https, host without `www.`, no trailing slash, fragment or tracking parameters). It's unique and separate from the editable `sourceUrl`. `source: spoonacular` rows predate web search and are kept as they are; when a web pick's key matches one's `sourceUrl`, that row is reused and given the key.
+`Recipe.sourceKey` is the normalized URL of the page a web pick came from, using its canonical link when that's on the same site (https, host without `www.`, no trailing slash, fragment or tracking parameters). It's unique and separate from the editable `sourceUrl`. `source: spoonacular` rows predate web search and are kept as they are; when a web pick's key matches one's `sourceUrl`, that row is reused and given the key.
 
 ### Dinner status rules
 - `unplanned`: no dishes yet. Shown as an empty slot.
@@ -137,10 +137,10 @@ ApiUsage
 - Max cook time (minutes; presets 15/30/45/60 plus custom), shared by both dishes.
 
 **How a row is searched.** Each dish runs up to two web searches (Tavily, §6) limited to the recipe sites:
-- **q1** (only with extras): `"<ingredient> <extras…> main dish recipe"` (or `side dish`).
-- **q2**: `"<ingredient> main dish recipe"` (or `side dish`).
+- **q1** (only with extras): `"<ingredient> <extras…> dinner recipe"` for a main, `"… side dish recipe"` for a side.
+- **q2**: the same without the extras.
 
-Each search returns up to 20 result URLs, which are pinned to the row's search session for an hour. The app reads each result page's schema.org `Recipe` data (title, image, total time, servings, ingredient lines, category) and filters it locally. A result is offered only when:
+Each search returns up to 20 result URLs, which are pinned to the row's search session for an hour. Listing pages (paths with `/category/`, `/collection/`, `/gallery/`, `/page/`, `/tag/` and the like) are skipped without being fetched. The app reads each result page's schema.org `Recipe` data (title, image, total time, servings, ingredient lines, category) and filters it locally. A result is offered only when:
 - its page has recipe data and a **listed cook time** (total time, or prep plus cook). Recipes without a time are left out, since they can't be held to the budget;
 - its category doesn't clearly say it's something else (a dessert or drink, or a side when looking for a main). Recipes with no category are kept;
 - it passes the current relaxation step (below). "Mentions" means a whole-word, case-insensitive match in the ingredient lines, allowing a plural ("carrot" matches "2 carrots", but "ham" doesn't match "graham crackers").
@@ -242,7 +242,7 @@ The time budget applies **per dish**, on the assumption that dishes are cooked i
 
 ### Recipe search (Tavily)
 - The API key is set in the **`TAVILY_API_KEY` env var** and used **server-side only**. It is never sent to the browser. Dev and tests use fixtures unless `TAVILY_LIVE=1`.
-- Each search is `POST /search` with `search_depth=basic` (1 credit), `max_results=20` and `include_domains` set to the recipe sites: `RECIPE_SITES` (comma-separated), or by default seriouseats.com, simplyrecipes.com, bbcgoodfood.com, bonappetit.com, budgetbytes.com and allrecipes.com.
+- Each search is `POST /search` with `search_depth=basic` (1 credit), `max_results=20` and `include_domains` set to the recipe sites: `RECIPE_SITES` (comma-separated), or by default bbcgoodfood.com, budgetbytes.com, recipetineats.com, skinnytaste.com, pinchofyum.com, themediterraneandish.com, cafedelites.com, delish.com and loveandlemons.com (decision 62).
 - **Caching:** results are cached for **1 hour** (`SearchCache`) as the ordered `{url, title}` list only, keyed by the query and the site list. Identical searches in flight share one request.
 - **Credits:** each uncached search adds the credits Tavily reports to `SearchUsage` for the UTC month. This is the app's own count; Tavily's dashboard has the real balance. Below a tenth of `TAVILY_MONTHLY_CREDITS` (default 1,000) left, the suggest flow warns.
 - **Errors:** HTTP 432/433 (plan or usage limit) fall back to **library-only matches** with a banner. 429 says when to try again (`Retry-After`). A refused key (401), other errors and timeouts (8 s) show a retry button. None of them block manual entry.
@@ -395,6 +395,7 @@ The time budget applies **per dish**, on the assumption that dishes are cooked i
 59. **Pages are fetched only from the recipe-site allowlist, over https, at public addresses**, since search results come from the open web. Changing `RECIPE_SITES` changes both what's searched and what may be fetched.
 60. **A search's result lists are pinned for an hour** so "Show 3 more" walks a stable list; after that the search starts again.
 61. **The same recipe is recognized by its normalized URL (`sourceKey`)**, derived on the server from the picked page. Older Spoonacular recipes are matched by their link the first time they're picked again.
+62. **The default recipe sites were picked from live checks** (Dec 2026): each is covered by Tavily and serves recipe data with times. Serious Eats, Simply Recipes and Allrecipes returned no Tavily results at all, and including them cut the results for the others; Bon Appétit's pages list no cook time; Cookie and Kate, Damn Delicious, Food52 and The Kitchn refuse page fetches. A page's identity is its same-site canonical link when it declares one, and a result with the same site and title as one already shown is skipped, so tracking-parameter and comment-page copies don't repeat. Mains search for "dinner recipe" rather than "main dish recipe", which mostly found sites' main-dish category pages.
 
 ## 10. Risks and open questions
 - **Recipe sites' terms:** the app fetches single recipe pages a household member asked for and saves an adult-confirmed copy of the ingredients, never the instructions. Each site's terms on automated fetching weren't reviewed one by one. Sites that block the fetch simply drop out of results; remove any site that objects from `RECIPE_SITES`.

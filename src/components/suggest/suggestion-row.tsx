@@ -160,7 +160,7 @@ export function SuggestionRow({
   );
 }
 
-/** "seriouseats.com" for crediting a page whose site has no name. */
+/** "budgetbytes.com" for crediting a page whose site has no name. */
 function siteOf(url: string): string {
   try {
     return new URL(url).hostname.replace(/^www\./, "");

@@ -19,7 +19,7 @@ import {
   type RelaxStep,
 } from "@/lib/suggest/relax";
 import { getUsage, QuotaExhaustedError, searchRecipes, type CallOptions } from "@/lib/tavily/client";
-import { isAllowedHost } from "@/lib/tavily/sites";
+import { isAllowedHost, isListingPage } from "@/lib/tavily/sites";
 import { appendDish, editDinner, markPlanned, recipeDetailFields, type Tx } from "./planner";
 import { parsePendingIngredients } from "./ingredients";
 import { assertAdult } from "./permissions";
@@ -208,19 +208,24 @@ const inputsHash = (i: { role: string; ingredient: string; extras: string[]; max
     .update(JSON.stringify([i.role, i.ingredient.toLowerCase(), i.extras.map((e) => e.toLowerCase()), i.maxTime]))
     .digest("hex");
 
-/** The two searches: with the extras (q1), and without (q2). */
+/**
+ * The two searches: with the extras (q1), and without (q2). Mains say
+ * "dinner": "main dish" mostly finds sites' main-dish category pages.
+ */
 function queryText(q: "q1" | "q2", i: { role: "main" | "side"; ingredient: string; extras: string[] }) {
   const words = q === "q1" ? [i.ingredient, ...i.extras] : [i.ingredient];
-  return `${words.join(" ")} ${i.role === "main" ? "main dish" : "side dish"} recipe`;
+  return `${words.join(" ")} ${i.role === "main" ? "dinner" : "side dish"} recipe`;
 }
 
-/** Search results the page reader may fetch (https, on a recipe site), deduplicated. */
+/** Search results worth reading (https, on a recipe site, not a listing page), deduplicated. */
 function fetchableUrls(urls: string[]): string[] {
   const seen = new Set<string>();
   return urls.filter((raw) => {
     try {
       const url = new URL(raw);
-      if (url.protocol !== "https:" || !isAllowedHost(url.hostname) || seen.has(url.href)) return false;
+      if (url.protocol !== "https:" || !isAllowedHost(url.hostname) || isListingPage(url) || seen.has(url.href)) {
+        return false;
+      }
       seen.add(url.href);
       return true;
     } catch {
@@ -228,6 +233,10 @@ function fetchableUrls(urls: string[]): string[] {
     }
   });
 }
+
+/** The same recipe at another URL on its site (a print or comment-page copy) has the same title. */
+const titleKey = (r: WebRecipe) =>
+  `title:${new URL(r.url).hostname.replace(/^www\./, "")}:${r.title.toLowerCase().replace(/\s+/g, " ")}`;
 
 /** The pinned session for "Show 3 more", or a new one for a first page. */
 async function openSession(db: DbOrTx, hash: string, sessionId: string | undefined, now: Date) {
@@ -326,7 +335,9 @@ export async function suggestDishes(
         { budget, fetcher: opts.fetcher, now },
       );
       for (const [url, p] of pages) {
-        if (p.outcome !== "aborted") read.set(url, p.outcome === "ok" ? { ...p, key: p.recipe.key } : p);
+        if (p.outcome !== "aborted") {
+          read.set(url, p.outcome === "ok" ? { ...p, key: p.recipe.key, aliases: [titleKey(p.recipe)] } : p);
+        }
       }
       return new Map(urls.map((u) => [u, read.get(u) ?? { outcome: "aborted" }]));
     },

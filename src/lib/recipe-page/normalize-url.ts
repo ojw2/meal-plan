@@ -2,7 +2,7 @@
 // same page found twice, with or without "www." or tracking parameters,
 // normalizes to the same key.
 
-const TRACKING = /^(utm_.*|fbclid|gclid|dclid|msclkid|mc_cid|mc_eid|_ga|ref|ref_src)$/i;
+const TRACKING = /^(utm_.*|fbclid|gclid|dclid|msclkid|mc_cid|mc_eid|_ga|_gl|_kx|ref|ref_src)$/i;
 
 /** The normalized form of an http(s) URL, or null if it isn't one. */
 export function normalizeRecipeUrl(raw: string | null | undefined): string | null {

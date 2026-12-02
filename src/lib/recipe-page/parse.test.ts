@@ -26,7 +26,16 @@ describe("parseRecipePage", () => {
       ingredients: ["2 lb chicken thighs", "1 lemon", "4 cloves garlic"],
       categories: ["Dinner", "Main Course"],
       siteName: null,
+      canonicalUrl: null,
     });
+  });
+
+  it("reads the page's https canonical link, whatever the attribute order", () => {
+    const withLink = (tag: string) => `<html><head>${tag}</head>${page(recipe)}</html>`;
+    expect(parseRecipePage(withLink(`<link rel="canonical" href="https://a.example/r/">`))?.canonicalUrl).toBe("https://a.example/r/");
+    expect(parseRecipePage(withLink(`<link href='https://a.example/r' rel='canonical' />`))?.canonicalUrl).toBe("https://a.example/r");
+    expect(parseRecipePage(withLink(`<link rel="canonical" href="http://a.example/r">`))?.canonicalUrl).toBeNull();
+    expect(parseRecipePage(withLink(`<link rel="alternate" href="https://a.example/amp">`))?.canonicalUrl).toBeNull();
   });
 
   it("finds the recipe in an @graph or array, with @type as a list, and the site's name", () => {

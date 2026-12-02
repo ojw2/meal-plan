@@ -32,6 +32,22 @@ export const defaultPageFetcher = (): PageFetcher => (isLive() ? livePageFetcher
 
 const webRecipeSchema = pageRecipeSchema.extend({ url: z.string(), key: z.string() });
 
+const siteOf = (url: URL) => url.hostname.toLowerCase().replace(/\.$/, "").replace(/^www\./, "");
+
+/**
+ * The URL that identifies a page: its declared canonical when that's on the
+ * same site (it drops tracking parameters and comment-page copies), else
+ * where the fetch ended up.
+ */
+export function identityUrl(fetchedUrl: string, canonical: string | null): string {
+  if (!canonical) return fetchedUrl;
+  try {
+    return siteOf(new URL(canonical)) === siteOf(new URL(fetchedUrl)) ? canonical : fetchedUrl;
+  } catch {
+    return fetchedUrl;
+  }
+}
+
 /** Reads `urls` (from cache where possible), fetching uncached ones in parallel. */
 export async function readRecipePages(
   db: DbOrTx,
@@ -65,9 +81,10 @@ export async function readRecipePages(
         return results.set(url, { outcome: "failed" });
       }
       const recipe = parseRecipePage(fetched.html);
-      const key = normalizeRecipeUrl(fetched.url);
+      const pageUrl = recipe ? identityUrl(fetched.url, recipe.canonicalUrl) : fetched.url;
+      const key = normalizeRecipeUrl(pageUrl);
       const result: PageResult =
-        recipe && key ? { outcome: "ok", recipe: { ...recipe, url: fetched.url, key } } : { outcome: "no_recipe" };
+        recipe && key ? { outcome: "ok", recipe: { ...recipe, url: pageUrl, key } } : { outcome: "no_recipe" };
       results.set(url, result);
       const expiresAt = new Date(now.getTime() + TTL_MS);
       const values = { outcome: result.outcome, recipe: result.outcome === "ok" ? result.recipe : null, expiresAt };

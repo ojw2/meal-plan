@@ -146,6 +146,29 @@ describe("collectWithRelaxation", () => {
     expect(res.cursor.offsets[0]).toBe(2);
   });
 
+  it("treats a page matching an alias of one already taken (same site and title) as already shown", async () => {
+    const res = await collectWithRelaxation<R>({
+      steps,
+      cursor: newLadderCursor(4),
+      exclude: new Set(),
+      accepts,
+      list: async () => ["https://example.com/a", "https://example.com/a/comment-page-1", "https://example.com/b"],
+      load: async (urls) =>
+        new Map(
+          urls.map((u): [string, Loaded<R>] => [
+            u,
+            {
+              outcome: "ok",
+              recipe: { id: u.endsWith("/b") ? 2 : 1, minutes: 10 },
+              key: u,
+              aliases: [u.endsWith("/b") ? "title:b" : "title:a"],
+            },
+          ]),
+        ),
+    });
+    expect(ids(res.found)).toEqual([1, 2]);
+  });
+
   it("counts failed pages so the caller can tell 'sites down' from 'no matches'", async () => {
     const f = fake({ q2: [1, 2] }, recipes, { failing: [1, 2] });
     const res = await run(f, steps);

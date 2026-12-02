@@ -12,6 +12,8 @@ export const pageRecipeSchema = z.object({
   ingredients: z.array(z.string()),
   categories: z.array(z.string()),
   siteName: z.string().nullable(),
+  /** The page's `<link rel="canonical">`, if it's an https URL. */
+  canonicalUrl: z.string().nullable(),
 });
 export type PageRecipe = z.infer<typeof pageRecipeSchema>;
 
@@ -117,6 +119,25 @@ function siteName(all: Node[]): string | null {
   return null;
 }
 
+const LINK = /<link\b[^>]*>/gi;
+
+/** The https URL in the page's `<link rel="canonical">`, or null. */
+function canonicalUrl(html: string): string | null {
+  for (const [tag] of html.matchAll(LINK)) {
+    if (!/\brel\s*=\s*["']?canonical["'\s>]/i.test(tag)) continue;
+    const href = tag.match(/\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i);
+    const raw = href && text(href[1] ?? href[2] ?? href[3]);
+    try {
+      const url = raw ? new URL(raw) : null;
+      if (url?.protocol === "https:") return url.href;
+    } catch {
+      // ignore
+    }
+    return null;
+  }
+  return null;
+}
+
 const SCRIPT = /<script\b[^>]*\btype\s*=\s*["']?application\/ld\+json["']?[^>]*>([\s\S]*?)<\/script\s*>/gi;
 
 /** The page's first schema.org Recipe, or null if it has none. */
@@ -147,5 +168,6 @@ export function parseRecipePage(html: string): PageRecipe | null {
     ingredients: ingredients(recipe.recipeIngredient ?? recipe.ingredients),
     categories: asArray(recipe.recipeCategory).map(text).filter(Boolean),
     siteName: siteName(all),
+    canonicalUrl: canonicalUrl(html),
   };
 }

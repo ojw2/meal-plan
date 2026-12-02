@@ -13,7 +13,7 @@ import type { TavilyResponse, Transport } from "../transport";
  * "search-down" times out, and "sites-down" returns pages that fail to load.
  */
 
-const IGNORED = new Set(["recipe", "recipes", "main", "side", "dish", "with", "and"]);
+const IGNORED = new Set(["recipe", "recipes", "dinner", "side", "dish", "with", "and"]);
 
 const json = (status: number, body: unknown, headers: Record<string, string> = {}): TavilyResponse => ({
   status,

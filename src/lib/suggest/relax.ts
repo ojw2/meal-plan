@@ -30,7 +30,8 @@ export const newLadderCursor = (steps: number): LadderCursor => ({
 
 /** A candidate page as read: a recipe with its identity, or why there's none. */
 export type Loaded<R> =
-  | { outcome: "ok"; recipe: R; key: string }
+  /** `aliases` are other identities that also count as "already shown" (e.g. site + title). */
+  | { outcome: "ok"; recipe: R; key: string; aliases?: string[] }
   | { outcome: "no_recipe" }
   | { outcome: "failed" }
   /** Not read (out of time or fetches). The candidate stays for next time. */
@@ -107,8 +108,10 @@ export async function collectWithRelaxation<R>(opts: {
         cursor.offsets[i]++;
         scanned++;
         if (page.outcome === "failed") failed++;
-        if (page.outcome !== "ok" || exclude.has(page.key) || !accepts(step, page.recipe)) continue;
-        exclude.add(page.key);
+        if (page.outcome !== "ok") continue;
+        const keys = [page.key, ...(page.aliases ?? [])];
+        if (keys.some((k) => exclude.has(k)) || !accepts(step, page.recipe)) continue;
+        for (const k of keys) exclude.add(k);
         found.push({ recipe: page.recipe, step });
       }
     }

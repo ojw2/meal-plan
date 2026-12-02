@@ -20,6 +20,7 @@ describe("normalizeRecipeUrl", () => {
       "https://WWW.BudgetBytes.com./chicken-fajitas/",
       "https://www.budgetbytes.com/chicken-fajitas/#recipe",
       "https://www.budgetbytes.com/chicken-fajitas/?utm_source=x&fbclid=y&gclid=z",
+      "https://www.budgetbytes.com/chicken-fajitas/?_kx=abc.123",
     ]) {
       expect(normalizeRecipeUrl(url)).toBe(key);
     }
