@@ -21,8 +21,8 @@ export const EXPORT_VERSION = 1;
 /**
  * Everything the household has entered (SPEC §4.10, §12): settings, members
  * (without password or PIN hashes), recipes, dinners, dishes, recurring
- * rules and grocery state. Sessions, login attempts, the Spoonacular cache
- * and quota, and week unlocks are left out. Adults only.
+ * rules and grocery state. Sessions, login attempts, search caches and
+ * sessions, API usage counts, and week unlocks are left out. Adults only.
  */
 export async function exportHousehold(db: Db, actor: SessionUser, now = new Date()) {
   assertAdult(actor);

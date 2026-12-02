@@ -1,20 +1,14 @@
 import "server-only";
-import { createHash } from "node:crypto";
-import { and, eq, gte, lt } from "drizzle-orm";
+import { eq } from "drizzle-orm";
 import type { z } from "zod";
 import type { DbOrTx } from "@/db";
-import { apiUsage, searchCache } from "@/db/schema";
+import { apiUsage } from "@/db/schema";
 import { defaultTransport, type Transport } from "./transport";
-import {
-  complexSearchSchema,
-  parseIngredientsSchema,
-  type ComplexSearchResponse,
-  type ParsedIngredient,
-} from "./types";
+import { parseIngredientsSchema, type ParsedIngredient } from "./types";
 
-// Every Spoonacular call goes through here (SPEC §6): responses are cached
-// for an hour, quota headers are recorded, and failures become one of two
-// errors the suggest flow knows how to show.
+// Every Spoonacular call goes through here (SPEC §6). Spoonacular only
+// parses ingredient lines now; recipe search is Tavily (src/lib/tavily).
+// Quota headers are recorded, and failures become one of two errors.
 
 /** The daily quota is used up (HTTP 402). Resets at midnight UTC. */
 export class QuotaExhaustedError extends Error {
@@ -32,9 +26,7 @@ export class SpoonacularUnavailableError extends Error {
   }
 }
 
-/** The free tier's ToS allows caching for at most an hour. */
-export const CACHE_TTL_MS = 60 * 60 * 1000;
-/** Below this many points left, the suggest flow warns. */
+/** Below this many points left, settings warns. */
 export const LOW_QUOTA_POINTS = 20;
 
 export type CallOptions = { transport?: Transport; now?: Date };
@@ -70,46 +62,8 @@ async function recordQuota(db: DbOrTx, now: Date, headers: Headers, exhausted: b
     });
 }
 
-/** Stable cache key: path plus params in sorted order. */
-export function cacheKey(path: string, params: URLSearchParams): string {
-  const sorted = new URLSearchParams([...params].sort(([a], [b]) => a.localeCompare(b)));
-  return createHash("sha256").update(`${path}?${sorted}`).digest("hex");
-}
-
 /**
- * A cached-or-fresh GET, validated against `schema` (invalid responses are
- * never cached). Throws QuotaExhaustedError or SpoonacularUnavailableError.
- */
-export async function spoonacularGet<T>(
-  db: DbOrTx,
-  path: string,
-  params: URLSearchParams,
-  schema: z.ZodType<T>,
-  { transport = defaultTransport(), now = new Date() }: CallOptions = {},
-): Promise<T> {
-  const key = cacheKey(path, params);
-  const freshAfter = new Date(now.getTime() - CACHE_TTL_MS);
-  // Expired entries must be deleted, not just ignored (Spoonacular ToS).
-  await db.delete(searchCache).where(lt(searchCache.fetchedAt, freshAfter));
-  const [cached] = await db
-    .select({ response: searchCache.response })
-    .from(searchCache)
-    .where(and(eq(searchCache.queryHash, key), gte(searchCache.fetchedAt, freshAfter)));
-  if (cached) {
-    const hit = schema.safeParse(cached.response);
-    if (hit.success) return hit.data;
-  }
-
-  const body = await request(db, path, params, undefined, schema, { transport, now });
-  await db
-    .insert(searchCache)
-    .values({ queryHash: key, response: body as object, fetchedAt: now })
-    .onConflictDoUpdate({ target: searchCache.queryHash, set: { response: body as object, fetchedAt: now } });
-  return body;
-}
-
-/**
- * One uncached request: checks the quota first, records the quota headers,
+ * One request: checks the quota first, records the quota headers,
  * and validates the response against `schema`.
  */
 async function request<T>(
@@ -146,33 +100,6 @@ async function request<T>(
   }
   return parsed.data;
 }
-export type ComplexSearchParams = {
-  type: "main course" | "side dish";
-  maxReadyTime: number;
-  offset: number;
-  number: number;
-} & ({ includeIngredients: string; query?: never } | { query: string; includeIngredients?: never });
-
-/** `GET /recipes/complexSearch` with recipe information and ingredients (SPEC §4.3). */
-export async function complexSearch(
-  db: DbOrTx,
-  p: ComplexSearchParams,
-  opts?: CallOptions,
-): Promise<ComplexSearchResponse> {
-  const params = new URLSearchParams({
-    type: p.type,
-    maxReadyTime: String(p.maxReadyTime),
-    addRecipeInformation: "true",
-    fillIngredients: "true",
-    sort: "popularity",
-    offset: String(p.offset),
-    number: String(p.number),
-  });
-  if (p.includeIngredients !== undefined) params.set("includeIngredients", p.includeIngredients);
-  if (p.query !== undefined) params.set("query", p.query);
-  return spoonacularGet(db, "/recipes/complexSearch", params, complexSearchSchema, opts);
-}
-
 /**
  * `POST /recipes/parseIngredients` (SPEC §4.4): structured name, amount,
  * unit, aisle and ingredient id for each line. Not cached: the results are

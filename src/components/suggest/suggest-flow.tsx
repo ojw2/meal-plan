@@ -10,7 +10,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import type { SuggestResponse } from "@/lib/services/suggest";
-import { MAX_EXTRAS } from "@/lib/spoonacular/relax";
+import { MAX_EXTRAS } from "@/lib/suggest/relax";
 import { SuggestionRow, type Choice, type Row } from "./suggestion-row";
 
 const PROTEINS = [
@@ -115,7 +115,7 @@ export function SuggestFlow({ date, initialQuota }: { date: string; initialQuota
                 hasMore: page.hasMore,
                 status: page.status,
                 message: page.message,
-                noMore: more && page.status === "ok" && page.results.length === 0,
+                noMore: more && page.status === "ok" && page.results.length === 0 && !page.hasMore,
               },
         ),
       );
@@ -150,7 +150,7 @@ export function SuggestFlow({ date, initialQuota }: { date: string; initialQuota
 
   function goToSide() {
     setStage("side");
-    // The side search starts only once it's needed, to save API points.
+    // The side search starts only once it's needed, to save search credits.
     if (sideRow && !sideRow.cursor && !sideRow.loading) load(sideRow, false);
   }
 
@@ -164,7 +164,7 @@ export function SuggestFlow({ date, initialQuota }: { date: string; initialQuota
     <div className="flex flex-col gap-4">
       {quota.low && quota.left !== null && quota.left > 0 && (
         <p role="status" className="rounded-2xl bg-muted px-4 py-3 text-sm">
-          Only {Math.floor(quota.left)} Spoonacular points left today. Each search uses about one.
+          Only {Math.floor(quota.left)} recipe search credits left this month. Each new search uses one or two.
         </p>
       )}
 
@@ -424,9 +424,9 @@ function StageNav({
 type PickedDish = { role: Row["role"]; choice: Exclude<Choice, { kind: "skip" }> };
 
 /**
- * Review before saving. Spoonacular's terms don't allow keeping its recipe
- * details, so each new Spoonacular pick shows them prefilled for the adult to
- * confirm or edit. What's saved is the household's own copy (SPEC §9).
+ * Review before saving. Each new pick from a recipe site shows its details
+ * prefilled for the adult to confirm or edit. What's saved is the household's
+ * own copy (SPEC §9); the instructions stay on the site, linked.
  */
 function Confirm({ date, picks, onBack }: { date: string; picks: PickedDish[]; onBack: () => void }) {
   if (picks.length === 0) {
@@ -443,7 +443,7 @@ function Confirm({ date, picks, onBack }: { date: string; picks: PickedDish[]; o
     if (choice.kind === "library") return { kind: "library", recipeId: choice.match.recipeId, role };
     const s = choice.suggestion;
     if (s.libraryRecipeId) return { kind: "library", recipeId: s.libraryRecipeId, role };
-    return { kind: "spoonacular", role, spoonacularId: s.spoonacularId, title: s.title, imageUrl: s.imageUrl };
+    return { kind: "web", role, url: s.url, title: s.title, imageUrl: s.imageUrl };
   });
 
   return (
@@ -453,7 +453,7 @@ function Confirm({ date, picks, onBack }: { date: string; picks: PickedDish[]; o
         <input type="hidden" name="date" value={date} />
         <input type="hidden" name="picks" value={JSON.stringify(payload)} />
         {picks.map(({ role, choice }, i) => {
-          const s = choice.kind === "spoonacular" && !choice.suggestion.libraryRecipeId ? choice.suggestion : null;
+          const s = choice.kind === "web" && !choice.suggestion.libraryRecipeId ? choice.suggestion : null;
           const title = choice.kind === "library" ? choice.match.title : choice.suggestion.title;
           return (
             <Card key={i} size="sm">
@@ -502,7 +502,7 @@ function Confirm({ date, picks, onBack }: { date: string; picks: PickedDish[]; o
                     name={`sourceUrl-${i}`}
                     type="url"
                     inputMode="url"
-                    defaultValue={s.sourceUrl ?? ""}
+                    defaultValue={s.url}
                   />
                 </CardContent>
               )}

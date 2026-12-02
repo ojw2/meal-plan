@@ -1,5 +1,5 @@
 {
- "_comment": "Fixture corpus for SPOONACULAR_LIVE unset. Recipe-information shape; the fixture transport derives complexSearch pages from it. Hand-written, not real Spoonacular data.",
+ "_comment": "Hand-written fixture corpus, not real recipe data. Feeds the Tavily and recipe-page fixtures (search) and the Spoonacular parse fixture (ingredient ids).",
  "recipes": [
   {
    "id": 900001,

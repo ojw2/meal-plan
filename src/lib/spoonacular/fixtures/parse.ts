@@ -1,4 +1,4 @@
-import corpus from "./recipes.json";
+import corpus from "@/lib/fixtures/recipes.json";
 
 /**
  * Stand-in for `POST /recipes/parseIngredients`. A small rule-based parser:

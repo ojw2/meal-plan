@@ -6,7 +6,7 @@
 
 A self-hosted, web-first app, frameworks to embed your web app as a mobile app, that one household uses to plan **dinners** for the week and assign **who cooks** each dish. Meals come from one of two places:
 
-1. **Suggest:** the user enters a protein and the ingredients to cook it with, a cooking-time budget, and optionally a side ingredient and what to cook it with. The app queries Spoonacular and offers 3 main-dish options, then 3 side-dish options. The user ends up with at most one main and one side.
+1. **Suggest:** the user enters a protein and the ingredients to cook it with, a cooking-time budget, and optionally a side ingredient and what to cook it with. The app searches a short list of recipe sites and offers 3 main-dish options, then 3 side-dish options. The user ends up with at most one main and one side.
 2. **Manual:** the user types what they plan to cook. Only the name is required.
 
 From the week's plan the app derives a live, aggregated, editable **grocery list**.
@@ -56,7 +56,7 @@ CookSchedule
   weekday (0–6) -> userId?             -- default cook per weekday
 
 Recipe                                  -- the household library
-  id, source: spoonacular|manual, spoonacularId?, title,
+  id, source: web|manual|spoonacular, spoonacularId?, sourceKey?, title,
   dishType: main|side, readyInMinutes?, servings?,
   imageUrl?, sourceUrl?, notes?, isFavorite, archivedAt?,
   createdAt
@@ -85,11 +85,22 @@ ManualGroceryItem
   id, weekStartDate, text, checked, createdBy
 
 SearchCache
-  queryHash, response (json), fetchedAt   -- TTL 1 hour
+  queryHash, response (json), fetchedAt   -- TTL 1 hour; Tavily results as ordered {url, title}
+
+SuggestSession
+  id, inputsHash, lists {q1?, q2?} (ordered result URLs), createdAt   -- TTL 1 hour
+
+RecipePageCache
+  url, outcome: ok|no_recipe, recipe (json)?, expiresAt   -- 24 h; failed fetches aren't stored
+
+SearchUsage
+  month (YYYY-MM, UTC), credits           -- Tavily credits, counted by the app
 
 ApiUsage
-  date, pointsUsed, pointsLeft (from response headers)
+  date, pointsUsed, pointsLeft (from Spoonacular's response headers; parsing only)
 ```
+
+`Recipe.sourceKey` is the normalized URL of the page a web pick came from, using its canonical link when that's on the same site (https, host without `www.`, no trailing slash, fragment or tracking parameters). It's unique and separate from the editable `sourceUrl`. `source: spoonacular` rows predate web search and are kept as they are; when a web pick's key matches one's `sourceUrl`, that row is reused and given the key.
 
 ### Dinner status rules
 - `unplanned`: no dishes yet. Shown as an empty slot.
@@ -119,32 +130,40 @@ ApiUsage
 - Tapping a day opens the **day editor**: add a dish (Suggest, Manual, or From library), reorder or remove dishes, set the night's cook, set the servings override, or mark the night Eat out / Leftovers.
 - Week actions (adults only): **Copy last week**, **Grocery list**.
 
-### 4.3 Suggest flow (Spoonacular)
+### 4.3 Suggest flow (web search)
 **Inputs:**
 - **Main:** a protein (free text with autocomplete from common proteins, required) and the ingredients to cook it with (0–3 chips, free text, e.g. "lemon", "garlic").
 - **Side (optional):** one side ingredient (free text, e.g. "broccoli") and the ingredients to cook it with (0–3 chips). The side's chips need a side ingredient.
 - Max cook time (minutes; presets 15/30/45/60 plus custom), shared by both dishes.
 
+**How a row is searched.** Each dish runs up to two web searches (Tavily, §6) limited to the recipe sites:
+- **q1** (only with extras): `"<ingredient> <extras…> dinner recipe"` for a main, `"… side dish recipe"` for a side.
+- **q2**: the same without the extras.
+
+Each search returns up to 20 result URLs, which are pinned to the row's search session for an hour. Listing pages (paths with `/category/`, `/collection/`, `/gallery/`, `/page/`, `/tag/` and the like) are skipped without being fetched. The app reads each result page's schema.org `Recipe` data (title, image, total time, servings, ingredient lines, category) and filters it locally. A result is offered only when:
+- its page has recipe data and a **listed cook time** (total time, or prep plus cook). Recipes without a time are left out, since they can't be held to the budget;
+- its category doesn't clearly say it's something else (a dessert or drink, or a side when looking for a main). Recipes with no category are kept;
+- it passes the current relaxation step (below). "Mentions" means a whole-word, case-insensitive match in the ingredient lines, allowing a plural ("carrot" matches "2 carrots", but "ham" doesn't match "graham crackers").
+
 **Step 1: pick a main.**
-- Call `GET /recipes/complexSearch` with `includeIngredients=<protein>,<extras…>`, `type=main course`, `maxReadyTime=<time>`, `addRecipeInformation=true`, `fillIngredients=true`, `number=3`, `sort=popularity`.
-- Each card shows the image, title, ready time, the time-budget badge, and a source link.
-- **Show 3 more** fetches the next page (`offset += 3`) and excludes recipe IDs already shown in this session.
-- Household library recipes with `dishType=main` that match the protein and time are shown first under the label "From your recipes", those mentioning more of the extras first. They cost no API points.
+- Each card shows the image, title, ready time, the time-budget badge, and the recipe site's name linking to the page.
+- **Show 3 more** continues down the pinned result lists from where the last page stopped, never repeating a recipe. A search session older than an hour has to be started again.
+- Household library recipes with `dishType=main` that match the protein and time are shown first under the label "From your recipes", those mentioning more of the extras first. They cost no search credits, and they aren't repeated among the search results.
 
 **Step 2: pick a side (only when a side ingredient was entered).**
-- One row: call `complexSearch` with `includeIngredients=<side ingredient>,<extras…>`, `type=side dish`, `maxReadyTime=<time>`, `number=3`, with library matches first as for the main.
+- One row, searched like the main but as a side dish, with library matches first.
 - Like the main, the row has **Show 3 more** and **Skip**. At most one main and one side are picked.
 
-**Constraint relaxation.** If a search returns fewer than 3 results, the app retries with progressively relaxed constraints and labels every relaxed result with the reason:
-1. Strict: the main ingredient and all its extras.
-2. Without the extras (only when there are any). Badge: "Without lemon, garlic", naming the extras the recipe doesn't use.
-3. `maxReadyTime × 1.5`, then `× 2`. Badge: "35 min (over your 20 min)".
-4. Move the ingredient from `includeIngredients` to a `query` text match. Badge: "Similar to ‘tofu’".
+**Constraint relaxation.** Until 3 results are collected, the app walks these steps and labels every relaxed result with the reason:
+1. Strict (q1): mentions the main ingredient and all its extras, within the time budget.
+2. Without the extras (q2; only when there are any). Badge: "Without lemon, garlic", naming the extras the recipe's title and ingredients don't mention.
+3. Time budget × 1.5, then × 2 (same q2 results, re-filtered; no new search). Badge: "35 min (over your 20 min)".
+4. Any q2 result within × 2 time, whether or not it mentions the ingredient. Badge: "Similar to ‘tofu’".
 5. If results are still empty, show "No matches for X. Try a different protein/ingredient or add it manually."
 
-Relaxation steps stop as soon as 3 results are collected. The time budget applies **per dish**, on the assumption that dishes are cooked in parallel.
+The time budget applies **per dish**, on the assumption that dishes are cooked in parallel. Each request reads at most 16 pages and stops after 12 seconds; unread results stay queued for **Show 3 more**.
 
-**Commit.** After picking the main and side, a **Review** step shows each new Spoonacular pick's ingredients, servings, ready time and link, prefilled and editable. Saving stores each chosen recipe in the household library as the household's own copy (deduplicated by `spoonacularId`; see §6), then creates `Dish` rows on that dinner with the default cook.
+**Commit.** After picking the main and side, a **Review** step shows each new pick's ingredients, servings, ready time and link, prefilled and editable. Saving stores each chosen recipe in the household library as the household's own copy (deduplicated by `sourceKey`, which the server derives from the picked page's URL; see §3 and §6), then creates `Dish` rows on that dinner with the default cook.
 
 ### 4.4 Manual entry
 - Required: dish name and role (main or side).
@@ -208,7 +227,8 @@ Relaxation steps stop as soon as 3 results are collected. The time budget applie
 - Default cook schedule (weekday to adult, or none)
 - Members: add, edit, reset password or PIN, archive
 - Recurring rules
-- Spoonacular quota meter: points used and left today, from the API response headers
+- Recipe search meter: Tavily credits used this month, as counted by the app
+- Ingredient parsing meter: Spoonacular points used and left today, from the API response headers
 - **Export all data as JSON** (download)
 
 ## 5. Real-time sync
@@ -218,14 +238,24 @@ Relaxation steps stop as soon as 3 results are collected. The time budget applie
 - Conflicts resolve as **last write wins** at the row level (dish, check). Checking a grocery item is idempotent.
 - The client reconnects with backoff and does a full refetch after reconnecting.
 
-## 6. Spoonacular integration
-- The API key is set in the **`SPOONACULAR_API_KEY` env var** and used **server-side only** (Next.js route handlers proxy all calls). It is never sent to the browser.
-- **Caching:** search responses are cached by normalized query hash for **1 hour** (`SearchCache`). The 3-more pagination reuses cached pages when possible.
-- **Quota:** the server reads `X-API-Quota-Used` and `X-API-Quota-Left` from each response and records them in `ApiUsage`.
-  - When fewer than about 20 points are left, a warning shows in the suggest flow.
-  - When the quota is exhausted (HTTP 402), the suggest flow falls back to **library-only matches** with a banner. Manual entry still works, and ingredient parsing is deferred to a background retry the next day.
-- **Library persistence:** Spoonacular's terms allow storing only a recipe's id, title and image URL. Those are kept as-is. Ingredients, servings, ready time and source URL are stored as the **household's own copy**, which an adult confirms or edits in the Review step (§4.3). Images are hotlinked rather than downloaded. Cooking instructions are **not** stored. The app links to `sourceUrl` instead, crediting the source as the terms require.
-- Errors and timeouts (8 s) show a retry button and never block manual entry.
+## 6. External services
+
+### Recipe search (Tavily)
+- The API key is set in the **`TAVILY_API_KEY` env var** and used **server-side only**. It is never sent to the browser. Dev and tests use fixtures unless `TAVILY_LIVE=1`.
+- Each search is `POST /search` with `search_depth=basic` (1 credit), `max_results=20` and `include_domains` set to the recipe sites: `RECIPE_SITES` (comma-separated), or by default bbcgoodfood.com, budgetbytes.com, recipetineats.com, skinnytaste.com, pinchofyum.com, themediterraneandish.com, cafedelites.com, delish.com and loveandlemons.com (decision 62).
+- **Caching:** results are cached for **1 hour** (`SearchCache`) as the ordered `{url, title}` list only, keyed by the query and the site list. Identical searches in flight share one request.
+- **Credits:** each uncached search adds the credits Tavily reports to `SearchUsage` for the UTC month. This is the app's own count; Tavily's dashboard has the real balance. Below a tenth of `TAVILY_MONTHLY_CREDITS` (default 1,000) left, the suggest flow warns.
+- **Errors:** HTTP 432/433 (plan or usage limit) fall back to **library-only matches** with a banner. 429 says when to try again (`Retry-After`). A refused key (401), other errors and timeouts (8 s) show a retry button. None of them block manual entry.
+
+### Recipe pages
+- Result pages are fetched only from **https on port 443, on the recipe sites (or their subdomains), at public IP addresses**. The address check happens when the socket connects, every DNS answer must be public, redirects (at most 3) are re-checked at each hop, bodies are capped at 2 MB, and each page has 6 seconds.
+- Each page's schema.org `Recipe` JSON-LD is read and clipped to the Review step's limits. Pages are cached in `RecipePageCache` for 24 hours when read (with or without a recipe). Failed fetches aren't stored, so a retry tries them again; within one request a failed page isn't fetched twice.
+- When every page a request looked at failed to load, the row says "The recipe sites aren't responding." with a retry that reads them again, rather than "No matches".
+- **Library persistence:** ingredients, servings, ready time and source URL are stored as the **household's own copy**, which an adult confirms or edits in the Review step (§4.3). Images are hotlinked rather than downloaded. Cooking instructions are **not** stored; cards and saved recipes link to the page, credited with the site's name.
+
+### Ingredient parsing (Spoonacular)
+- The API key is set in the **`SPOONACULAR_API_KEY` env var** and used server-side only. Dev and tests use a built-in parser unless `SPOONACULAR_LIVE=1`.
+- **Quota:** the server reads `X-API-Quota-Used` and `X-API-Quota-Left` from each response and records them in `ApiUsage`. When the quota is exhausted (HTTP 402), ingredient parsing is deferred to a background retry the next day.
 
 ## 7. Technical architecture
 
@@ -244,7 +274,7 @@ Relaxation steps stop as soon as 3 results are collected. The time budget applie
 ### Deployment
 - `docker-compose.yml` with three services: `app`, `db` (Postgres, volume-backed) and `backup` (nightly `pg_dump`, keeping the last 14 dumps on a mounted NAS path).
 - **Remote access via Tailscale.** The server is reachable only on the tailnet. HTTPS uses Tailscale MagicDNS certificates (`tailscale serve` or `tailscale cert` with a reverse proxy), which PWA install and secure cookies require. Each household phone runs the Tailscale app. No ports are exposed to the internet.
-- Env vars: `DATABASE_URL`, `SPOONACULAR_API_KEY`, `SESSION_SECRET`, `TZ` (the household time zone is still stored in the DB).
+- Env vars: `DATABASE_URL`, `SESSION_SECRET`, `TAVILY_API_KEY`, `SPOONACULAR_API_KEY`, `TZ` (the household time zone is still stored in the DB); optional `TAVILY_LIVE`, `SPOONACULAR_LIVE`, `TAVILY_MONTHLY_CREDITS`, `RECIPE_SITES`.
 
 ### Security
 - Login rate limiting: 5 failed attempts per username per 15 minutes, then a temporary lockout. This matters most for short kid PINs.
@@ -255,8 +285,11 @@ Relaxation steps stop as soon as 3 results are collected. The time budget applie
 
 | Case | Behavior |
 |---|---|
-| Fewer than 3 API matches | Relaxation ladder with labeled badges (§4.3) |
-| Quota exhausted | Library-only suggestions; manual entry still works; parsing deferred |
+| Fewer than 3 search matches | Relaxation ladder with labeled badges (§4.3) |
+| Search credits used up | Library-only suggestions; manual entry still works |
+| Recipe sites down | "The recipe sites aren't responding." with a retry; library and manual entry still work |
+| Result page without recipe data or cook time | Skipped |
+| Spoonacular quota exhausted | Ingredient parsing deferred to the next day |
 | Plan changes after shopping | Live list; increases resurface; removed bought items go to "No longer needed" |
 | Mixed units that can't merge | Listed side by side, never guessed |
 | Recipe missing servings | No scaling |
@@ -271,7 +304,7 @@ Relaxation steps stop as soon as 3 results are collected. The time budget applie
 | Past week edit | Read-only; adults can unlock with a confirmation (logged) |
 | Two adults edit the same dish | Last write wins; SSE refreshes the other client |
 | DST or time zone | Dates stored as local `DATE`; "today" computed in the household time zone |
-| Same recipe chosen twice | Library deduplicates by `spoonacularId` |
+| Same recipe chosen twice | Library deduplicates by `sourceKey` (older recipes by their link) |
 
 ## 9. Decisions made on your behalf (please confirm)
 1. **Time budget is for meal**, the total time it takes to have dinner ready.
@@ -306,7 +339,7 @@ Relaxation steps stop as soon as 3 results are collected. The time budget applie
 21. **The text-match step uses the doubled time budget.** Each result's badge reflects the recipe itself: any recipe over the budget is labeled "N min (over your M min)", and any found by text match is labeled "Similar to ‘X’".
 22. **Either row can be skipped, including the main**, for example to add a side to a night that already has a main. At least one dish must be picked, and at most one main and one side (decision 52).
 23. **Picking a Spoonacular recipe already in the library reuses that recipe** and skips the Review fields. If it was archived, it's restored with the newly confirmed copy.
-24. **Quota is tracked per UTC date**, because Spoonacular resets at midnight UTC. Cached pages are still served when the quota is exhausted. Searching is adults-only, since it spends quota. Expired cache rows are deleted, not just ignored.
+24. **Quota is tracked per UTC date**, because Spoonacular resets at midnight UTC. Cached pages are still served when the quota is exhausted. Searching is adults-only, since it spends quota. Expired cache rows are deleted, not just ignored. *(Search moved to Tavily in decision 54; its credits are counted per UTC month. Searching is still adults-only.)*
 25. **Fixtures are a hand-written sample corpus.** No API key was available to record real responses. A fixture transport filters the corpus the way `complexSearch` would. The ingredients `quota-exhausted` and `spoonacular-down` simulate a 402 and a timeout. Production must set `SPOONACULAR_LIVE=1`.
 
 **Added during Milestone 4:**
@@ -352,9 +385,22 @@ Relaxation steps stop as soon as 3 results are collected. The time budget applie
 52. **The suggest flow picks at most one main and one side**, each searched with its own ingredient plus up to 3 ingredients to cook it with. This replaces up to 3 side rows, one per ingredient. Adding more dishes to a night is still possible with manual entry or "From library".
 53. **Extra ingredients are required at first and dropped before anything else is relaxed**, so a result missing an extra still fits the time budget. A result found without the extras is badged with the ones it doesn't use ("Without lemon"), judged from its title and ingredient lines. Extras that repeat the main ingredient or each other are ignored. "Show 3 more" keeps the same extras.
 
+**Added with web recipe search (issue 14):**
+
+54. **Recipe search uses Tavily web search over a short list of recipe sites, replacing Spoonacular's `complexSearch`**, whose results were poor. Allrecipes has no API, and Brave and Google need a card or are closed to new users; Tavily's free plan (1,000 credits a month) doesn't. Spoonacular still parses ingredient lines.
+55. **Results are filtered by the app from each page's schema.org Recipe data**, not by the search engine: ingredients by whole-word match in the ingredient lines (with plurals), time from the page's total or prep plus cook time, and dish type from its category.
+56. **Recipes with no listed cook time are left out**, so the time budget always means what it says.
+57. **Recipes with no category are kept**; only a category that clearly says otherwise (dessert, drink, the other role) drops a result.
+58. **The "Similar to" step accepts any search result within twice the time**, since a web search has already matched the ingredient as text. It replaces Spoonacular's `query` text match.
+59. **Pages are fetched only from the recipe-site allowlist, over https, at public addresses**, since search results come from the open web. Changing `RECIPE_SITES` changes both what's searched and what may be fetched.
+60. **A search's result lists are pinned for an hour** so "Show 3 more" walks a stable list; after that the search starts again.
+61. **The same recipe is recognized by its normalized URL (`sourceKey`)**, derived on the server from the picked page. Older Spoonacular recipes are matched by their link the first time they're picked again.
+62. **The default recipe sites were picked from live checks** (Dec 2026): each is covered by Tavily and serves recipe data with times. Serious Eats, Simply Recipes and Allrecipes returned no Tavily results at all, and including them cut the results for the others; Bon Appétit's pages list no cook time; Cookie and Kate, Damn Delicious, Food52 and The Kitchn refuse page fetches. A page's identity is its same-site canonical link when it declares one, and a result with the same site and title as one already shown is skipped, so tracking-parameter and comment-page copies don't repeat. Mains search for "dinner recipe" rather than "main dish recipe", which mostly found sites' main-dish category pages.
+
 ## 10. Risks and open questions
-- **Spoonacular ToS:** *(reviewed in Milestone 3)* The terms allow caching for at most 1 hour and permanent storage of only the recipe id, title and image URL. The app keeps those and stores the rest as the household's own, adult-confirmed copy (§6, decision 19). This is still a grey area. If Spoonacular objects, drop the prefill and have adults type ingredients themselves.
-- **Free-tier quota (~150 points/day):** a full suggest flow with a side and a couple of rerolls costs several points. Heavy planning days could exhaust the quota. Watch `ApiUsage` for the first few weeks, then decide whether the paid tier is worth it.
+- **Recipe sites' terms:** the app fetches single recipe pages a household member asked for and saves an adult-confirmed copy of the ingredients, never the instructions. Each site's terms on automated fetching weren't reviewed one by one. Sites that block the fetch simply drop out of results; remove any site that objects from `RECIPE_SITES`.
+- **Tavily credits (1,000/month free):** a suggest flow costs one or two credits per dish, and repeats within an hour are free. Watch the Settings meter for the first few weeks.
+- **Spoonacular parsing quota (~150 points/day):** parsing a saved recipe's ingredients costs a point or two. Heavy planning days could defer parsing to the next day.
 - **iOS PWA quirks:** no notifications are planned, so the main risks are session cookie persistence and Tailscale VPN reconnect latency when the app is opened.
 - **Unit conversion quality:** Spoonacular ingredient IDs make grouping reliable, but amounts like "1 can" or "1 bunch" won't merge. This is acceptable by design.
 

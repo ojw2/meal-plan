@@ -23,6 +23,9 @@ const server = spawn("node", ["server.js"], {
     HOSTNAME: "127.0.0.1",
     DATABASE_URL: databaseUrl,
     SESSION_SECRET: "e2e-secret-e2e-secret-e2e-secret-1234",
+    // Always fixtures, even when .env turns the real APIs on for dev.
+    TAVILY_LIVE: "",
+    SPOONACULAR_LIVE: "",
   },
 });
 for (const sig of ["SIGINT", "SIGTERM"] as const) process.on(sig, () => server.kill(sig));

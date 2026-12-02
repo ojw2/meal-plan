@@ -5,7 +5,7 @@ import { SuggestFlow } from "@/components/suggest/suggest-flow";
 import { getDb } from "@/db";
 import { requireUser } from "@/lib/auth/dal";
 import { plannerCalendar, weekAccess } from "@/lib/services/planner";
-import { getQuota, isQuotaLow } from "@/lib/spoonacular/client";
+import { getUsage } from "@/lib/tavily/client";
 import { formatDate, isIsoDate, weekStartOf } from "@/lib/time";
 
 export const metadata: Metadata = { title: "Suggest a dinner" };
@@ -19,7 +19,7 @@ export default async function SuggestPage({ params }: PageProps<"/day/[date]/sug
   const access = await weekAccess(db, user, weekStartOf(date, cal.weekStartDay), cal.today);
   // Kids and locked past weeks get the read-only day view instead.
   if (!access.editable) redirect(`/day/${date}`);
-  const quota = await getQuota(db);
+  const usage = await getUsage(db);
 
   return (
     <>
@@ -27,7 +27,7 @@ export default async function SuggestPage({ params }: PageProps<"/day/[date]/sug
         <BackLink href={`/day/${date}`}>{formatDate(date, { weekday: "long", month: "short", day: "numeric" })}</BackLink>
         <h1 className="text-3xl font-extrabold tracking-tight">Suggest a dinner</h1>
       </div>
-      <SuggestFlow date={date} initialQuota={{ left: quota?.left ?? null, low: isQuotaLow(quota) }} />
+      <SuggestFlow date={date} initialQuota={{ left: usage.left, low: usage.low }} />
     </>
   );
 }

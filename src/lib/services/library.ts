@@ -1,7 +1,7 @@
 import { and, asc, desc, eq, ilike, isNotNull, isNull, lt, sql } from "drizzle-orm";
 import { z } from "zod";
 import type { Db, DbOrTx } from "@/db";
-import { dinners, dishes, recipeIngredients, recipes } from "@/db/schema";
+import { dinners, dishes, recipeIngredients, recipeSourceEnum, recipes } from "@/db/schema";
 import type { SessionUser } from "@/lib/auth/session";
 import { ServiceError } from "@/lib/errors";
 import { publish } from "@/lib/events";
@@ -104,7 +104,7 @@ export async function listLibrary(
 }
 
 export type RecipeDetails = LibraryItem & {
-  source: "spoonacular" | "manual";
+  source: (typeof recipeSourceEnum.enumValues)[number];
   servings: number | null;
   sourceUrl: string | null;
   notes: string | null;

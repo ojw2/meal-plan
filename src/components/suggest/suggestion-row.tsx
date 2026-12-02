@@ -8,7 +8,7 @@ import type { LibraryMatch, SuggestCursor, Suggestion } from "@/lib/services/sug
 
 export type Choice =
   | { kind: "library"; match: LibraryMatch }
-  | { kind: "spoonacular"; suggestion: Suggestion }
+  | { kind: "web"; suggestion: Suggestion }
   | { kind: "skip" };
 
 /** One row of the flow: the main or the side. */
@@ -23,7 +23,7 @@ export type Row = {
   cursor: SuggestCursor | null;
   hasMore: boolean;
   loading: boolean;
-  /** Spoonacular trouble, from the last response. */
+  /** Search trouble, from the last response. */
   status: "ok" | "quota_exhausted" | "unavailable";
   message?: string;
   /** A request that failed outright (e.g. signed out). */
@@ -35,7 +35,7 @@ export type Row = {
 
 export function choiceKey(c: Choice | null): string | null {
   if (!c || c.kind === "skip") return null;
-  return c.kind === "library" ? `l:${c.match.recipeId}` : `s:${c.suggestion.spoonacularId}`;
+  return c.kind === "library" ? `l:${c.match.recipeId}` : `w:${c.suggestion.key}`;
 }
 
 export function SuggestionRow({
@@ -83,13 +83,13 @@ export function SuggestionRow({
 
       {row.status === "quota_exhausted" && (
         <p role="status" className="rounded-2xl bg-muted px-4 py-3 text-sm">
-          Spoonacular&apos;s daily limit is used up, so only your own recipes are shown. You can still add a
+          Recipe search&apos;s monthly limit is used up, so only your own recipes are shown. You can still add a
           dish by hand.
         </p>
       )}
       {(row.status === "unavailable" || row.error) && (
         <div role="alert" className="flex flex-wrap items-center gap-2 rounded-2xl bg-muted px-4 py-3 text-sm">
-          <span className="flex-1">{row.error ?? row.message ?? "Spoonacular isn't responding."}</span>
+          <span className="flex-1">{row.error ?? row.message ?? "Recipe search isn't responding."}</span>
           <Button variant="outline" onClick={onRetry} disabled={row.loading}>
             Retry
           </Button>
@@ -98,16 +98,16 @@ export function SuggestionRow({
 
       {row.results.length > 0 && (
         <section className="flex flex-col gap-2" aria-label={`Suggestions: ${row.ingredient}`}>
-          {row.library.length > 0 && <h3 className="text-sm font-medium">From Spoonacular</h3>}
+          {row.library.length > 0 && <h3 className="text-sm font-medium">From recipe sites</h3>}
           {row.results.map((s) => (
             <OptionCard
-              key={s.spoonacularId}
+              key={s.key}
               title={s.title}
               imageUrl={s.imageUrl}
-              sourceUrl={s.sourceUrl}
-              sourceName={s.sourceName}
-              chosen={chosen === `s:${s.spoonacularId}`}
-              onToggle={() => toggle({ kind: "spoonacular", suggestion: s })}
+              sourceUrl={s.url}
+              sourceName={s.siteName ?? siteOf(s.url)}
+              chosen={chosen === `w:${s.key}`}
+              onToggle={() => toggle({ kind: "web", suggestion: s })}
               meta={
                 <>
                   {s.readyInMinutes != null && !s.overBudget && <Minutes value={s.readyInMinutes} />}
@@ -134,7 +134,7 @@ export function SuggestionRow({
           Finding recipes…
         </p>
       )}
-      {nothing && (
+      {nothing && !row.hasMore && (
         <p className="text-sm">
           No matches for {row.ingredient}. Try a different {row.role === "main" ? "protein" : "ingredient"} or
           add it manually.
@@ -158,6 +158,25 @@ export function SuggestionRow({
       </div>
     </div>
   );
+}
+
+/** "budgetbytes.com" for crediting a page whose site has no name. */
+function siteOf(url: string): string {
+  try {
+    return new URL(url).hostname.replace(/^www\./, "");
+  } catch {
+    return "Recipe";
+  }
+}
+
+/** Only http(s) links and https images are rendered; anything else is dropped. */
+function safeUrl(url: string | null, protocols: string[]): string | null {
+  if (!url) return null;
+  try {
+    return protocols.includes(new URL(url).protocol) ? url : null;
+  } catch {
+    return null;
+  }
 }
 
 /** "Without lemon, garlic": extras the recipe doesn't use. */
@@ -191,13 +210,15 @@ function OptionCard({
   chosen: boolean;
   onToggle: () => void;
 }) {
+  const image = safeUrl(imageUrl, ["https:"]);
+  const link = safeUrl(sourceUrl, ["https:", "http:"]);
   return (
     <Card size="sm" className={chosen ? "ring-2 ring-primary" : undefined}>
       <CardContent className="flex items-center gap-3">
-        {imageUrl ? (
+        {image ? (
           // Hotlinked recipe images (SPEC §6); next/image would need every host allow-listed.
           // eslint-disable-next-line @next/next/no-img-element
-          <img src={imageUrl} alt="" className="size-16 shrink-0 rounded-lg object-cover" />
+          <img src={image} alt="" className="size-16 shrink-0 rounded-lg object-cover" />
         ) : (
           <div className="flex size-16 shrink-0 items-center justify-center rounded-lg bg-muted text-muted-foreground">
             <ImageOff className="size-5" />
@@ -207,10 +228,10 @@ function OptionCard({
           <span className="font-medium">{title}</span>
           <span className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
             {meta}
-            {sourceUrl && (
-              // Spoonacular's terms require crediting the original source.
+            {link && (
+              // Credit the recipe's site and link to it (SPEC §6).
               <a
-                href={sourceUrl}
+                href={link}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="inline-flex items-center gap-1 underline-offset-4 hover:underline"

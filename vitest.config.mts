@@ -16,6 +16,9 @@ export default defineConfig({
     env: {
       DATABASE_URL: testDatabaseUrl(),
       SESSION_SECRET: "test-secret-test-secret-test-secret-123",
+      // Always fixtures, even when .env turns the real APIs on for dev.
+      TAVILY_LIVE: "",
+      SPOONACULAR_LIVE: "",
     },
     // Integration tests share one database.
     fileParallelism: false,

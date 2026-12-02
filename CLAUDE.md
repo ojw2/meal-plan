@@ -47,10 +47,11 @@ A change is not done until all of these pass; report actual results, including f
 3. Playwright covers each user-facing flow touched
 4. Verified running under `docker compose up --build`, not just `pnpm dev`
 
-## Spoonacular
-- Free tier is about 150 points/day, so **mock by default**. Dev and tests use recorded fixtures. Hit the real API only when `SPOONACULAR_LIVE=1`.
-- All calls go through server-side route handlers. The API key (`SPOONACULAR_API_KEY`) must never reach the client bundle.
-- When recording new fixtures, strip the API key from saved URLs/headers.
+## External APIs (Tavily search, Spoonacular parsing)
+- Free tiers are small (Tavily ~1,000 credits/month, Spoonacular ~150 points/day), so **mock by default**. Dev and tests use fixtures built from `src/lib/fixtures/recipes.json`. Hit the real APIs only when `TAVILY_LIVE=1` / `SPOONACULAR_LIVE=1`.
+- All calls run on the server. API keys (`TAVILY_API_KEY`, `SPOONACULAR_API_KEY`) must never reach the client bundle.
+- Recipe pages are fetched only through `src/lib/recipe-page/fetch.ts` (https, allowlisted sites, public IPs only). Don't fetch search-result URLs any other way.
+- When recording new fixtures, strip API keys from saved URLs/headers.
 
 ## Domain rules that are easy to get wrong
 - Dinners are keyed by **local `DATE` in the household timezone**, never timestamps. Compute "today" in the household TZ.

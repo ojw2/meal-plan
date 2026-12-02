@@ -10,8 +10,13 @@ services:
     environment:
       DATABASE_URL: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB}
       SESSION_SECRET: ${SESSION_SECRET:?set SESSION_SECRET in .env}
+      TAVILY_API_KEY: ${TAVILY_API_KEY:-}
+      # Unset = built-in sample recipes. Set to 1 in .env for real recipe search.
+      TAVILY_LIVE: ${TAVILY_LIVE:-}
+      TAVILY_MONTHLY_CREDITS: ${TAVILY_MONTHLY_CREDITS:-}
+      RECIPE_SITES: ${RECIPE_SITES:-}
       SPOONACULAR_API_KEY: ${SPOONACULAR_API_KEY:-}
-      # Unset = built-in sample recipes. Set to 1 in .env for the real API.
+      # Unset = built-in ingredient parser. Set to 1 in .env for the real API.
       SPOONACULAR_LIVE: ${SPOONACULAR_LIVE:-}
       COOKIE_SECURE: ${COOKIE_SECURE:-true}
       TZ: ${TZ:-UTC}
