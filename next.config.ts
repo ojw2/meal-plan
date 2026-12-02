@@ -6,6 +6,8 @@ const nextConfig: NextConfig = {
   // via SSE, so dynamic rendering is simpler than Suspense-wrapping every
   // session read.
   cacheComponents: false,
+  // The recipe-page reader uses undici's Agent directly (src/lib/recipe-page/fetch.ts).
+  serverExternalPackages: ["undici"],
   async headers() {
     return [
       {

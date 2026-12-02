@@ -24,7 +24,8 @@ const createdAt = () =>
   timestamp("created_at", { withTimezone: true }).notNull().defaultNow();
 
 export const roleEnum = pgEnum("role", ["adult", "kid"]);
-export const recipeSourceEnum = pgEnum("recipe_source", ["spoonacular", "manual"]);
+// "spoonacular" rows predate web search (SPEC §6) and are kept as-is.
+export const recipeSourceEnum = pgEnum("recipe_source", ["spoonacular", "manual", "web"]);
 export const dishRoleEnum = pgEnum("dish_role", ["main", "side"]);
 export const dinnerStatusEnum = pgEnum("dinner_status", [
   "planned",
@@ -117,6 +118,12 @@ export const recipes = pgTable(
     id: uuid("id").primaryKey().defaultRandom(),
     source: recipeSourceEnum("source").notNull(),
     spoonacularId: integer("spoonacular_id"),
+    /**
+     * The normalized URL a web search result was fetched from
+     * (`normalizeRecipeUrl`); picking the same recipe again reuses this row.
+     * Separate from the editable `sourceUrl`.
+     */
+    sourceKey: text("source_key"),
     title: text("title").notNull(),
     dishType: dishRoleEnum("dish_type").notNull(),
     readyInMinutes: integer("ready_in_minutes"),
@@ -128,7 +135,11 @@ export const recipes = pgTable(
     archivedAt: timestamp("archived_at", { withTimezone: true }),
     createdAt: createdAt(),
   },
-  (t) => [uniqueIndex("recipes_spoonacular_id_idx").on(t.spoonacularId)],
+  (t) => [
+    uniqueIndex("recipes_spoonacular_id_idx").on(t.spoonacularId),
+    // Not partial: nulls never conflict, and ON CONFLICT can infer a plain index.
+    uniqueIndex("recipes_source_key_idx").on(t.sourceKey),
+  ],
 );
 
 export const recipeIngredients = pgTable(
@@ -251,10 +262,41 @@ export const searchCache = pgTable("search_cache", {
   fetchedAt: timestamp("fetched_at", { withTimezone: true }).notNull().defaultNow(),
 });
 
+/** Spoonacular's daily points, as it reports them (ingredient parsing). */
 export const apiUsage = pgTable("api_usage", {
   date: date("date", { mode: "string" }).primaryKey(),
   pointsUsed: real("points_used").notNull(),
   pointsLeft: real("points_left"),
+});
+
+/** Tavily search credits spent per UTC month, counted by the app (SPEC §6). */
+export const searchUsage = pgTable("search_usage", {
+  month: text("month").primaryKey(), // YYYY-MM
+  credits: integer("credits").notNull(),
+});
+
+export const pageOutcomeEnum = pgEnum("page_outcome", ["ok", "no_recipe"]);
+
+/**
+ * Recipe pages read during search, so "Show 3 more" and relaxing don't
+ * refetch them. Failed fetches aren't stored, so a retry tries again.
+ */
+export const recipePageCache = pgTable("recipe_page_cache", {
+  url: text("url").primaryKey(),
+  outcome: pageOutcomeEnum("outcome").notNull(),
+  recipe: jsonb("recipe"),
+  expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+});
+
+/**
+ * One suggest search: the ordered result URLs of each query, pinned so
+ * "Show 3 more" walks a stable list even if the search cache expires.
+ */
+export const suggestSessions = pgTable("suggest_sessions", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  inputsHash: text("inputs_hash").notNull(),
+  lists: jsonb("lists").$type<{ q1?: string[]; q2?: string[] }>().notNull(),
+  createdAt: createdAt(),
 });
 
 /** Past weeks a session has unlocked for editing (SPEC §4.9). Dies with the session. */

@@ -11,7 +11,8 @@ export async function resetDb() {
   await db().execute(sql`
     truncate household, users, sessions, login_attempts, cook_schedule, recipes,
       recipe_ingredients, recurring_rules, dinners, dishes, grocery_checks,
-      manual_grocery_items, search_cache, api_usage, audit_log, week_unlocks
+      manual_grocery_items, search_cache, api_usage, search_usage, recipe_page_cache,
+      suggest_sessions, audit_log, week_unlocks
     restart identity cascade
   `);
 }
